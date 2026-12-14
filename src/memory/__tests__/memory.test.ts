@@ -288,6 +288,67 @@ describe('MemoryStore', () => {
     await rm(scratch, { recursive: true, force: true });
   });
 
+  it('rebuilds search when the vector index file is corrupt', async () => {
+    const scratch = await mkdtemp(path.join(tmpdir(), 'memgrep-corrupt-'));
+    const first = await MemoryStore.open(scratch);
+    const id = await first.addChat({
+      title: 'Corrupt index recovery',
+      project: 'mem',
+      content: 'Assistant: The vector index file was truncated and must be rebuilt from sqlite.',
+    });
+    expect(id).not.toBeNull();
+    await first.persist();
+    first.close();
+
+    await writeFile(path.join(scratch, 'index.bin'), 'not a hnsw index');
+    const reopened = await MemoryStore.open(scratch);
+    const hits = await reopened.search('truncated vector index sqlite', 3);
+    expect(hits.map((hit) => hit.id)).toContain(id);
+    reopened.close();
+    await rm(scratch, { recursive: true, force: true });
+  }, 120_000);
+
+  it('does not re-embed chunks that are already in the index after deletes', async () => {
+    const scratch = await mkdtemp(path.join(tmpdir(), 'memgrep-pack-'));
+    const first = await MemoryStore.open(scratch);
+    const drop = await first.addChat({
+      title: 'Throwaway',
+      project: 'mem',
+      content: 'Assistant: This chat is deleted so later labels sit above the vector count.',
+    });
+    const keep = await first.addChat({
+      title: 'Keep me',
+      project: 'mem',
+      content: 'Assistant: Pack the index without embedding this chunk a second time.',
+    });
+    expect(drop).not.toBeNull();
+    expect(keep).not.toBeNull();
+    expect(first.deleteChat(drop!)).toBe(true);
+    await first.persist();
+    first.close();
+
+    const notes: string[] = [];
+    const original = console.error;
+    console.error = (...args: unknown[]) => {
+      notes.push(args.map(String).join(' '));
+      original(...args);
+    };
+    try {
+      const reopened = await MemoryStore.open(scratch);
+      const hits = await reopened.search('embedding this chunk a second time', 3);
+      expect(hits.map((hit) => hit.id)).toContain(keep);
+      reopened.close();
+      notes.length = 0;
+      const again = await MemoryStore.open(scratch);
+      await again.search('embedding this chunk a second time', 1);
+      again.close();
+      expect(notes.join('\n')).not.toMatch(/re-embedding|packing vector index/);
+    } finally {
+      console.error = original;
+      await rm(scratch, { recursive: true, force: true });
+    }
+  }, 120_000);
+
   it('persists and reopens with a rebuilt or loaded index', async () => {
     await store.persist();
     store.close();

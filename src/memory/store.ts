@@ -1,4 +1,4 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, unlinkSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -104,7 +104,7 @@ export class MemoryStore {
     this.searcher = new HybridSearchBackend(
       new VectorSearchBackend({
         db: this.db,
-        hnsw: this.hnsw,
+        hnsw: () => this.hnsw,
         ensureReady: () => this.ensureVectorsReady(),
         chunkCount: () =>
           (this.db.prepare('SELECT COUNT(*) AS n FROM chunks').get() as { n: number }).n,
@@ -161,9 +161,30 @@ export class MemoryStore {
 
     const store = new MemoryStore(dir, db, model, null, hnsw, 0, false);
     if (existsSync(indexPath)) {
-      await hnsw.readIndex(indexPath);
-      store.deriveNextLabel(hnsw.getCurrentCount());
-      if (heal) store.healOnFirstVectorOp = store.indexNeedsRepair();
+      try {
+        await hnsw.readIndex(indexPath);
+        store.deriveNextLabel(hnsw.getCurrentCount());
+        if (heal) store.healOnFirstVectorOp = store.indexNeedsRepair();
+      } catch (error) {
+        // A truncated or foreign index.bin used to abort ingest. SQLite still
+        // has the chunks, so drop the cache and rebuild on the first vector op.
+        console.error(
+          `memgrep: vector index at ${indexPath} could not be read (${
+            error instanceof Error ? error.message : error
+          }). Rebuilding from the database.`,
+        );
+        try {
+          unlinkSync(indexPath);
+        } catch {
+          // The next open will try again if the file is still there.
+        }
+        hnsw.initIndex(1024);
+        store.deriveNextLabel(0);
+        if (heal) {
+          const { n } = db.prepare('SELECT COUNT(*) AS n FROM chunks').get() as { n: number };
+          store.healOnFirstVectorOp = n > 0;
+        }
+      }
     } else {
       hnsw.initIndex(1024);
       store.deriveNextLabel(0);
@@ -176,11 +197,37 @@ export class MemoryStore {
   }
 
   private indexNeedsRepair(): boolean {
-    const indexCount = this.hnsw.getCurrentCount();
-    const row = this.db
-      .prepare('SELECT 1 AS ok FROM chunks WHERE label >= ? LIMIT 1')
-      .get(indexCount) as { ok: number } | undefined;
-    return row !== undefined;
+    const { n, maxL } = this.chunkLabelStats();
+    if (n === 0) return false;
+    // Deleted chats leave gaps. A label past the live count is not proof the
+    // vector is missing, but a huge gap means the index is sized for ids we
+    // no longer use and should be packed.
+    if (maxL + 1 > n * 2) return true;
+    const indexed = this.indexedLabels();
+    const labels = this.db.prepare('SELECT label FROM chunks').all() as { label: number }[];
+    return labels.some((row) => !indexed.has(row.label));
+  }
+
+  private chunkLabelStats(): { n: number; maxL: number } {
+    return this.db
+      .prepare('SELECT COUNT(*) AS n, COALESCE(MAX(label), -1) AS maxL FROM chunks')
+      .get() as { n: number; maxL: number };
+  }
+
+  private indexedLabels(): Set<number> {
+    const list = (this.hnsw as HierarchicalNSWType & { getIdsList?: () => number[] }).getIdsList?.() ?? [];
+    return new Set(list);
+  }
+
+  private vectorForLabel(label: number): number[] | undefined {
+    try {
+      const point = (this.hnsw as HierarchicalNSWType & { getPoint?: (id: number) => number[] }).getPoint?.(
+        label,
+      );
+      return point && point.length > 0 ? point : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private async ensureEmbedder(): Promise<Embedder> {
@@ -190,10 +237,9 @@ export class MemoryStore {
     return this.embedder;
   }
 
-  /** Load the embedding model if needed, then heal the index if that was deferred at open. */
-  private async ensureVectorsReady(): Promise<Embedder> {
-    const embedder = await this.ensureEmbedder();
-    if (!this.healOnFirstVectorOp) return embedder;
+  /** Heal the on-disk index before any embed. Does not load the model when nothing is missing. */
+  private async repairIfNeeded(): Promise<void> {
+    if (!this.healOnFirstVectorOp) return;
     this.healOnFirstVectorOp = false;
     const indexPath = path.join(this.dir, INDEX_FILE);
     if (existsSync(indexPath)) {
@@ -201,7 +247,12 @@ export class MemoryStore {
     } else {
       await this.rebuildFromDb();
     }
-    return embedder;
+  }
+
+  /** Load the embedding model if needed, then heal the index if that was deferred at open. */
+  private async ensureVectorsReady(): Promise<Embedder> {
+    await this.repairIfNeeded();
+    return this.ensureEmbedder();
   }
 
   private deriveNextLabel(indexCount: number): void {
@@ -214,20 +265,30 @@ export class MemoryStore {
   /**
    * SQLite commits per chat, but the HNSW index is only written on persist().
    * If a previous process died in between, the index on disk lags the
-   * database: chunks exist whose vectors were never saved. Detect that here,
-   * re-embed the missing chunks, and repair the index. SQLite is always the
-   * source of truth; the index is a rebuildable cache.
+   * database. Labels are not a dense 0..count range (deletes leave gaps), so
+   * membership is the HNSW id list, not `label >= count`. A large gap is packed
+   * back to 0..n-1, copying vectors that are already stored and embedding only
+   * the chunks the index does not have.
    */
   private async reconcile(heal: boolean): Promise<void> {
     const indexCount = this.hnsw.getCurrentCount();
     this.deriveNextLabel(indexCount);
     if (!heal) return;
 
-    // Labels are issued sequentially, so anything >= indexCount never reached disk.
-    const missing = this.db
-      .prepare('SELECT label, text FROM chunks WHERE label >= ? ORDER BY label')
-      .all(indexCount) as { label: number; text: string }[];
-    if (missing.length === 0) return;
+    const rows = this.db
+      .prepare('SELECT label, text FROM chunks ORDER BY chat_id, chunk_index, label')
+      .all() as { label: number; text: string }[];
+    if (rows.length === 0) return;
+
+    const indexed = this.indexedLabels();
+    const missing = rows.filter((row) => !indexed.has(row.label));
+    const sparse = this.chunkLabelStats().maxL + 1 > rows.length * 2;
+    if (missing.length === 0 && !sparse) return;
+
+    if (sparse) {
+      await this.packIndex(rows, indexed);
+      return;
+    }
 
     console.error(
       `memgrep: index is behind the database, re-embedding ${missing.length} missing chunk(s)...`,
@@ -240,12 +301,52 @@ export class MemoryStore {
     await this.persist();
   }
 
+  /** Rewrite chunk labels to 0..n-1 and rebuild HNSW at that size. */
+  private async packIndex(
+    rows: { label: number; text: string }[],
+    indexed: Set<number>,
+  ): Promise<void> {
+    const reused: number[][] = [];
+    const embedRows: { index: number; text: string }[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const cached = indexed.has(rows[i].label) ? this.vectorForLabel(rows[i].label) : undefined;
+      if (cached) reused[i] = Array.from(cached);
+      else embedRows.push({ index: i, text: rows[i].text });
+    }
+    console.error(
+      `memgrep: packing vector index (${rows.length} chunks, embedding ${embedRows.length} missing)...`,
+    );
+    if (embedRows.length > 0) {
+      const embedded = await this.embedBatched(embedRows.map((row) => row.text));
+      for (let i = 0; i < embedRows.length; i++) reused[embedRows[i].index] = embedded[i];
+    }
+
+    const relabel = this.db.prepare('UPDATE chunks SET label = ? WHERE label = ?');
+    const packLabels = this.db.transaction(() => {
+      for (const row of rows) relabel.run(-1 - row.label, row.label);
+      for (let i = 0; i < rows.length; i++) relabel.run(i, -1 - rows[i].label);
+      this.db.exec("INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')");
+    });
+    packLabels();
+
+    const capacity = Math.max(1024, nextPow2(rows.length));
+    const dimensions = Number(getMeta(this.db, 'dimensions') ?? DEFAULT_DIMENSIONS);
+    const packed = new HierarchicalNSW('cosine', dimensions);
+    packed.initIndex(capacity);
+    for (let i = 0; i < rows.length; i++) {
+      packed.addPoint(reused[i], i);
+    }
+    this.hnsw = packed;
+    this.nextLabel = rows.length;
+    await this.persist();
+  }
+
   /**
    * Add a chat. Returns the chat id, or null when skipped as unchanged.
    * A chat with the same `source` but different content is replaced.
    */
   async addChat(input: ChatInput): Promise<number | null> {
-    await this.ensureVectorsReady();
+    await this.repairIfNeeded();
     const hash = sha256(input.content);
     const existing = input.source
       ? (this.db.prepare('SELECT id, hash FROM chats WHERE source = ?').get(input.source) as
@@ -254,10 +355,10 @@ export class MemoryStore {
       : (this.db.prepare('SELECT id, hash FROM chats WHERE hash = ?').get(hash) as
           | { id: number; hash: string }
           | undefined);
-    if (existing) {
-      if (existing.hash === hash) return null;
-      this.deleteChat(existing.id);
-    }
+    if (existing?.hash === hash) return null;
+
+    await this.ensureEmbedder();
+    if (existing) this.deleteChat(existing.id);
 
     const pieces = chunkText(input.content);
     if (pieces.length === 0) return null;
@@ -482,6 +583,12 @@ function migrate(db: DatabaseType.Database): void {
       if (agentId) update.run(agentId, row.id);
     }
   }
+}
+
+function nextPow2(n: number): number {
+  let capacity = 1;
+  while (capacity < n) capacity *= 2;
+  return capacity;
 }
 
 function sha256(text: string): string {
