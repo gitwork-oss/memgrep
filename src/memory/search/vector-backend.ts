@@ -15,7 +15,8 @@ interface ChunkJoinRow {
 
 export interface VectorSearchDeps {
   db: DatabaseType.Database;
-  hnsw: HierarchicalNSWType;
+  /** Looked up on each search so a repaired index replaces the one from open. */
+  hnsw: () => HierarchicalNSWType;
   /** Called lazily so heal/reconcile still runs before the first search. */
   ensureReady: () => Promise<Embedder>;
   chunkCount: () => number;
@@ -36,7 +37,7 @@ export class VectorSearchBackend implements SearchBackend {
     const embedder = await this.deps.ensureReady();
     const vector = await embedder.embedOne(query);
     const neighborK = Math.min(Math.max(fetchK * 4, fetchK), total);
-    const { neighbors, distances } = this.deps.hnsw.searchKnn(vector, neighborK);
+    const { neighbors, distances } = this.deps.hnsw().searchKnn(vector, neighborK);
 
     const chunkStmt = this.deps.db.prepare(
       `SELECT c.text, c.chat_id, ch.title, ch.project, ch.tool, ch.created_at,
