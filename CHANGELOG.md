@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.4] - 2026-12-14
+
+### Fixed
+
+- **Ingest** - missing chunks are SQLite labels absent from the HNSW id list, so sparse labels left by deletes no longer re-embed chunks already in the index. A large gap is packed back to `0..n-1`, copying stored vectors and embedding only real gaps. Unchanged chats skip loading the embedding model.
+- **Corrupt `index.bin`** - an unreadable vector index is discarded and rebuilt from SQLite instead of aborting ingest.
+
 ## [1.7.3] - 2026-11-17
 
 ### Added
@@ -251,7 +258,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - SQLite + HNSW index with self-healing (rebuilds the vector cache from the database after crashes or interrupted ingests).
 - Idempotent ingestion by content hash; manual notes via `remember` land in the same searchable memory.
 
-[Unreleased]: https://github.com/gitwork-oss/memgrep/compare/v1.7.3...HEAD
+[Unreleased]: https://github.com/gitwork-oss/memgrep/compare/v1.7.4...HEAD
+[1.7.4]: https://github.com/gitwork-oss/memgrep/compare/v1.7.3...v1.7.4
 [1.7.3]: https://github.com/gitwork-oss/memgrep/compare/v1.7.0...v1.7.3
 [1.6.0]: https://github.com/darula-hpp/memgrep/compare/v1.5.5...v1.6.0
 [1.5.5]: https://github.com/darula-hpp/memgrep/compare/v1.5.4...v1.5.5
